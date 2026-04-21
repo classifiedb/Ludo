@@ -5,6 +5,26 @@ from random import choice
 from PIL import ImageTk, Image
 
 from settings import *
+
+# NOTE: Define which players are AI-controlled.
+# we keep the human as Green (flag 0) and make Red/Yellow/Blue (1,2,3) act automatically.
+AI_PLAYER_FLAGS = {1, 2, 3}
+AI_MOVE_DELAY_MS = 400  # small delay so UI updates remain visible
+
+# NOTE Assign AI types to each non-human player.
+# flag meanings in this codebase (based on colors list order): 0=Green, 1=Red, 2=Blue, 3=Yellow
+# NOTE : We'll use Red=random, Blue=heuristic, Yellow=utility to match your 3 agent types.
+AI_RANDOM = "random"
+AI_HEURISTIC = "heuristic"
+# Utility AI will be implemented; keep placeholder for now.
+AI_UTILITY = "utility"
+
+AI_AGENT_BY_FLAG = {
+    1: AI_RANDOM,     # Red (random/reflex agent)
+    2: AI_HEURISTIC,  # Blue (heuristic-based agent)
+    3: AI_UTILITY,    # Yellow (utility-based agent)  # NOTE 
+}
+
 from board import *
 
 
@@ -35,10 +55,7 @@ class Coin:
         roll = Dice.roll
         if len(roll) == 0:
             return
-
-        if roll[-1] == 6:
-            tkinter.messagebox.showerror('Error', 'You got 6, Please Roll Again')
-            return
+        # NOTE: Allow moving on a 6. The extra roll is handled after the move
 
         if len(roll) != 0 :
             n = len(self.path_list)
@@ -49,13 +66,13 @@ class Coin:
         check = (False, 0, 0)
         congrats = False
         if self.is_at_home():
-            if 6 in roll:
+            if roll[0] == 6:  # NOTE: single-roll model
                 check = self.can_attack(0)
                 self.canvas.coords(self.img, self.path_list[0][0] + 4 + self.pad_x, self.path_list[0][1] + 4)
                 self.curr_x = self.path_list[0][0]
                 self.curr_y = self.path_list[0][1]
                 self.curr_index = 0
-                Dice.remove_by_index(6)
+                Dice.roll = []  # NOTE (changed): consume the roll after leaving home
         else:
             check = self.can_attack(self.curr_index + roll[0])
             for i in range(roll[0] - 1):
@@ -75,7 +92,7 @@ class Coin:
 
             self.canvas.update()
             sleep(0.05)
-            Dice.remove()
+            Dice.roll = []  # NOTE: consume the roll after moving
             if self.curr_index == len(self.path_list) - 1:
                 self.win = 1
                 tkinter.messagebox.showinfo('INFO','!! Congratulations !!\nPlease Roll Dice Again')
@@ -186,7 +203,13 @@ class Coin:
         self.curr_index = -1
 
     def next_turn(self):
+        # NOTE: Turn logic now respects the Ludo rule:
+        # - If you rolled a 6, you get an extra roll.
+        # - If you roll 6 three times in a row, your turn is forfeited (handled in Dice.start).
         if len(Dice.roll) == 0:
+            if Dice.extra_turn:
+                # Same player continues; keep pieces enabled.
+                return
             Dice.set(self.flag)
 
     def set_playername(self, player):
@@ -196,18 +219,18 @@ class Coin:
 class Dice:
 
     chance = 0
-    roll = []
-    append_state = False
+    roll = []  # NOTE: single-roll model; either [] or [1..6]
+    append_state = False  # kept for compatibility (unused in new logic)
+    # NOTE: track consecutive sixes for the CURRENT player's turn
+    six_streak = 0
+    # NOTE: whether the current player earned an extra roll (last roll was 6)
+    extra_turn = False
 
     @classmethod
     def rolling(cls):
-        temp = choice(range(1, 9))
-        if temp > 6:
-            temp = 6
-
-        if len(cls.roll) == 0 or cls.roll[-1] == 6 or cls.append_state:
-            cls.roll.append(temp)
-            cls.append_state = False
+        # NOTE: Always roll exactly ONE die value.
+        temp = choice(range(1, 7))
+        cls.roll = [temp]
 
         dice = {
             1: 'de1.png',
@@ -223,22 +246,50 @@ class Dice:
         image_label.image = img
         image_label.place(x=250, y=300)
 
-        roll_label = tk.Label(ludo.get_frame(), text='{}'.format(' | '.join([str(x) for x in cls.roll])),
-                                 font=(None, 20), width=30, height=3, borderwidth=3, relief=tk.RAISED)
+        roll_label = tk.Label(
+            ludo.get_frame(),
+            text='{}'.format(' | '.join([str(x) for x in cls.roll])),
+            font=(None, 20),
+            width=30,
+            height=3,
+            borderwidth=3,
+            relief=tk.RAISED
+        )
         roll_label.place(x=100, y=200)
 
     @classmethod
     def start(cls):
-        Dice.rolling()
-        if cls.roll.count(6) >= 3:
-            if [cls.roll[-1], cls.roll[-2], cls.roll[-3]] == [6, 6, 6]:
-                for i in range(3):
-                   Dice.remove_by_index(6)
+        # NOTE: Enforce Ludo dice rules:
+        # 1) A roll of 6 grants an extra roll (after the move).
+        # 2) Three consecutive 6s forfeits the turn immediately.
+        # 3) Prevent rolling again before making a move (if a roll is already pending).
+        if len(cls.roll) != 0:
+            return  # already rolled; player must move a coin first
 
-            if cls.roll == []:
+        Dice.rolling()
+        last = cls.roll[0]
+
+        if last == 6:
+            cls.six_streak += 1
+            cls.extra_turn = True
+            if cls.six_streak >= 3:
+                # Forfeit turn
+                cls.roll = []
+                cls.six_streak = 0
+                cls.extra_turn = False
+                tkinter.messagebox.showinfo('INFO', 'Rolled 6 three times in a row. Turn forfeited!')
                 Dice.update_panel()
                 return
+        else:
+            cls.six_streak = 0
+            cls.extra_turn = False
+
         Dice.check_move_possibility()
+
+        # NOTEStep 3): If it's an AI player's turn, automatically select and move a legal coin
+        # after the roll is shown. This is what lets AIs bring a coin out on their first 6.
+        if cls.chance in AI_PLAYER_FLAGS and len(cls.roll) != 0:
+            root.after(AI_MOVE_DELAY_MS, ai_take_action)
 
     @classmethod
     def update_panel(cls):
@@ -249,6 +300,9 @@ class Dice:
 
     @classmethod
     def set(cls, flag):
+        # NOTE: when we advance to the next player, reset streak/extra-turn flags
+        cls.six_streak = 0
+        cls.extra_turn = False
         flag += 1
         cls.chance = flag
         if flag == 4:
@@ -264,6 +318,15 @@ class Dice:
                             borderwidth=3, relief=tk.SUNKEN)
             next_label.place(x=100, y=100)
 
+            # NOTE : Disable manual ROLL button during AI turns.
+            try:
+                if cls.chance in AI_PLAYER_FLAGS:
+                    button.config(state=tk.DISABLED)
+                else:
+                    button.config(state=tk.NORMAL)
+            except Exception:
+                pass
+
             roll_label = tk.Label(ludo.get_frame(), text='ROLL PLEASE', font=(None, 20), width=30, height=3, borderwidth=3, relief=tk.RAISED)
             roll_label.place(x=100, y=200)
 
@@ -271,6 +334,10 @@ class Dice:
             image_label = tk.Label(ludo.get_frame(), width=100, height=100, image=img, bg=Color.CYAN)
             image_label.image = img
             image_label.place(x=250, y=300)
+
+            # NOTE : Auto-roll for AI-controlled players.
+            if cls.chance in AI_PLAYER_FLAGS:
+                root.after(AI_MOVE_DELAY_MS, cls.start)
 
     @classmethod
     def remove(cls):
@@ -316,19 +383,46 @@ def align(x, y, color, path_list, flag):
     return container
 
 def startgame():
-    for i in range(4):
-        if players[i].get():
-            turn[i] = players[i].get()
+    """Start the game without requiring nickname entry.
+
+    NOTE (added): We keep the original UI/game flow, but remove the blocking
+    nickname prompt step. If entry widgets exist (legacy path), we still
+    respect them; otherwise we use the default `turn` list defined in code.
+    """
+    # NOTE: Only read from entry boxes if they exist (legacy support).
+    if 'players' in globals() and len(players) == 4:
+        for i in range(4):
+            try:
+                if players[i].get():
+                    turn[i] = players[i].get()
+            except Exception:
+                pass
+
+    # Keep coin ownership labels (if used elsewhere in UI/logic).
     for i in range(4):
         for j in range(4):
             colors[i][j].set_playername(turn[i])
 
-    start_label = tk.Label(ludo.get_frame(), text='! START ! Let\'s Begin with {}'.format(turn[0]), font=(None, 20),
-                         width=30, height=3, borderwidth=3, relief=tk.SUNKEN)
+    start_label = tk.Label(
+        ludo.get_frame(),
+        text="! START ! Let's Begin with {}".format(turn[0]),
+        font=(None, 20),
+        width=30,
+        height=3,
+        borderwidth=3,
+        relief=tk.SUNKEN
+    )
     start_label.place(x=100, y=100)
-    top.destroy()
+
+    # NOTE If the legacy nickname dialog exists, close it.
+    if 'top' in globals():
+        try:
+            top.destroy()
+        except Exception:
+            pass
 
 def create_enterpage():
+
     enter_label = tk.Label(top, text='Enter Your Nickname!', font=(None, 20), width=30, height=3,
                             borderwidth=3, relief=tk.RAISED)
     enter_label.place(x=20, y=20)
@@ -384,7 +478,230 @@ root.title('Ludo')
 ludo = LudoBoard(root)
 ludo.create()
 
-turn = ['Green', 'Red', 'Blue', 'Yellow']
+turn = ['Human Player', 'Random Agent', 'Heuristic Agent', 'Utility Agent']  # NOTE (added): display names for demo/report
+
+# NOTE: Legend box mapping colors to agent types (UI-only; does not change game logic)
+legend = tk.LabelFrame(ludo.get_frame(), text="Legend", bg=Color.CYAN, font=(None, 14))
+legend.place(x=40, y=20)
+
+tk.Label(legend, text="Green  → Human Player", bg=Color.CYAN, anchor="w", font=(None, 12)).pack(fill="x", padx=10, pady=2)
+tk.Label(legend, text="Red    → Random Agent", bg=Color.CYAN, anchor="w", font=(None, 12)).pack(fill="x", padx=10, pady=2)
+tk.Label(legend, text="Blue   → Heuristic Agent", bg=Color.CYAN, anchor="w", font=(None, 12)).pack(fill="x", padx=10, pady=2)
+tk.Label(legend, text="Yellow → Utility Agent", bg=Color.CYAN, anchor="w", font=(None, 12)).pack(fill="x", padx=10, pady=2)
+
+# NOTE : Pick a legal coin for the current AI player and move it.
+
+# NOTE : Move evaluation helpers for heuristic agent.
+def _square_has_opponent(flag: int, x: int, y: int):
+    """Return True if there is at least one opponent coin on (x,y)."""
+    for i in range(4):
+        if i == flag:
+            continue
+        for c in colors[i]:
+            if c.curr_x == x and c.curr_y == y and not c.is_at_home():
+                return True
+    return False
+
+def _count_opponents_on_square(flag: int, x: int, y: int):
+    cnt = 0
+    for i in range(4):
+        if i == flag:
+            continue
+        for c in colors[i]:
+            if c.curr_x == x and c.curr_y == y and not c.is_at_home():
+                cnt += 1
+    return cnt
+
+def _would_capture(coin, target_idx: int) -> bool:
+    """Approximate capture check without mutating game state."""
+    x, y, is_safe = coin.path_list[target_idx]
+    if is_safe:
+        return False
+    # In original can_attack(): capture happens when there is exactly 1 opponent on that square
+    # (and not a protected stack). We'll follow that behavior.
+    return _count_opponents_on_square(coin.flag, x, y) == 1
+
+def _heuristic_score(coin, roll: int) -> float:
+    """Heuristic: prefer captures, leaving home, and progress."""
+    if coin.is_at_home():
+        if roll != 6:
+            return -1e9  # illegal
+        target_idx = 0
+        base = 50.0  # leaving home is valuable early
+    else:
+        target_idx = coin.curr_index + roll
+        base = 0.0
+
+    # Progress reward
+    base += 1.5 * roll
+
+    # Captures are high value
+    if _would_capture(coin, target_idx):
+        base += 100.0
+
+    # Prefer landing on safe squares
+    if coin.path_list[target_idx][2]:
+        base += 10.0
+
+    # Slight preference for moving coins that are already out
+    if not coin.is_at_home():
+        base += 2.0
+
+    return base
+
+
+# NOTE : Utility-based evaluation helpers.
+def _coord_to_indices(path_list):
+    """Build a mapping from (x,y) -> list of indices in a path_list."""
+    m = {}
+    for idx, (x, y, _safe) in enumerate(path_list):
+        m.setdefault((x, y), []).append(idx)
+    return m
+
+# Precompute coordinate->indices maps for each player's path list (cheap and helps utility evaluation)
+_PATH_INDEX_MAPS = None
+
+def _init_path_maps_once():
+    global _PATH_INDEX_MAPS
+    if _PATH_INDEX_MAPS is not None:
+        return
+    _PATH_INDEX_MAPS = []
+    for plist in [path.green_path, path.red_path, path.blue_path, path.yellow_path]:
+        _PATH_INDEX_MAPS.append(_coord_to_indices(plist))
+
+def _risk_of_capture(flag: int, target_idx: int) -> float:
+    """Estimate risk that an opponent can capture the target square next turn.
+
+    We approximate by checking whether any opponent token could reach the same (x,y)
+    in 1..6 steps on their next roll (ignoring their own constraints like needing a 6 to leave home).
+    Safe squares are treated as zero risk (captures don't apply there in this codebase).
+    """  # NOTE (Step 5)
+    _init_path_maps_once()
+
+    my_coin_example = None  # only used to read coords/safe from my path list
+    # use any coin to access the player's path_list safely
+    # (colors[flag] is guaranteed to exist at runtime)
+    my_path = colors[flag][0].path_list
+    x, y, safe = my_path[target_idx]
+    if safe:
+        return 0.0
+
+    risk = 0.0
+    for opp_flag in range(4):
+        if opp_flag == flag:
+            continue
+        for opp_coin in colors[opp_flag]:
+            if opp_coin.disable or opp_coin.is_at_home():
+                continue
+            opp_path = opp_coin.path_list
+            idx_map = _PATH_INDEX_MAPS[opp_flag]
+            hits = idx_map.get((x, y), [])
+            for hit_idx in hits:
+                dist = hit_idx - opp_coin.curr_index
+                if 1 <= dist <= 6:
+                    # each threat adds some risk; multiple threats accumulate
+                    risk += 1.0
+                    break
+    return risk
+
+def _utility_score(coin, roll: int) -> float:
+    """Utility score: reward progress/captures/safety, penalize capture risk."""  # NOTE (added - Step 5)
+    # illegal moves get very low utility
+    if coin.is_at_home() and roll != 6:
+        return -1e9
+
+    if coin.is_at_home():
+        target_idx = 0
+    else:
+        target_idx = coin.curr_index + roll
+
+    path_list = coin.path_list
+    n = len(path_list)
+
+    # Base utility: progress toward finish
+    util = 2.0 * roll
+
+    # Big reward for finishing
+    if target_idx == n - 1:
+        util += 500.0
+
+    # Reward captures
+    if _would_capture(coin, target_idx):
+        util += 150.0
+
+    # Reward safe squares
+    if path_list[target_idx][2]:
+        util += 20.0
+
+    # Mild reward for leaving home (important early)
+    if coin.is_at_home() and roll == 6:
+        util += 60.0
+
+    # Penalize being capturable next turn (risk model)
+    risk = _risk_of_capture(coin.flag, target_idx)
+    util -= 40.0 * risk
+
+    return util
+
+def ai_pick_legal_coin(flag: int):
+    """Pick a legal coin for the current AI player."""  # NOTE (Step 4)
+    if len(Dice.roll) == 0:
+        return None
+    r = Dice.roll[0]
+
+    candidates = []
+    for c in colors[flag]:
+        if c.disable:
+            continue
+        if c.is_at_home():
+            if r == 6:
+                candidates.append(c)
+        else:
+            n = len(c.path_list)
+            max_moves = n - c.curr_index - 1
+            if max_moves >= r:
+                candidates.append(c)
+
+    if not candidates:
+        return None
+
+    agent = AI_AGENT_BY_FLAG.get(flag, AI_RANDOM)  # NOTE (Step 4)
+
+    if agent == AI_HEURISTIC:
+        # Choose the move with the highest heuristic score
+        best = max(candidates, key=lambda c: _heuristic_score(c, r))
+        return best
+
+    if agent == AI_UTILITY:  # NOTE (added - Step 5)
+        # Choose the move with the highest utility score (risk-aware).
+        best = max(candidates, key=lambda c: _utility_score(c, r))
+        return best
+
+
+    # Default: random (reflex) agent
+    return choice(candidates)
+
+
+
+def ai_take_action():
+    """Called after the dice is rolled for an AI player."""  # NOTE (Step 3)
+    flag = Dice.chance
+    if flag not in AI_PLAYER_FLAGS:
+        return
+
+    coin = ai_pick_legal_coin(flag)
+    if coin is None:
+        # No legal move; advance turn using existing logic
+        Dice.update_panel()
+        return
+
+    # Programmatically move the coin (same handler as a human click)
+    coin.moveCoin(None)
+
+    # If the AI earned an extra roll (rolled a 6), roll again automatically.
+    if Dice.extra_turn and len(Dice.roll) == 0 and Dice.chance in AI_PLAYER_FLAGS:
+        root.after(AI_MOVE_DELAY_MS, Dice.start)
+
 position = []
 colors = []
 colors.append(align(2.1*Board.SQUARE_SIZE, 2.1*Board.SQUARE_SIZE, color='green', path_list=path.green_path, flag=0))
@@ -414,10 +731,9 @@ However, if you roll a two, you can advance the coin by two squares and then it 
 '''
 tkinter.messagebox.showinfo('Welcome', welcome_msg)
 
-top = tk.Toplevel(root)
-top.geometry('600x600')
-top.title('Nickname')
-top.protocol("WM_DELETE_WINDOW", on_closing)
 root.protocol("WM_DELETE_WINDOW", on_closingroot)
-create_enterpage()
+
+# NOTE Skip the nickname dialog and start immediately with default player labels.
+startgame()
+
 root.mainloop()
